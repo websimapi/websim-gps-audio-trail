@@ -21,6 +21,7 @@ let isRecording = false;
 let isPlaying = false;
 let audioContext, microphone, audioProcessorNode;
 let map, userMarker, playbackMarker;
+let geoToBounds = null; // Geographic bounds for canvas mapping
 
 // Simplified trail data
 let trailData = []; // Array of {lat, lng, timestamp, audioSamples, canvasX, canvasY}
