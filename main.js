@@ -12,8 +12,9 @@ const hiddenCanvas = document.getElementById('hiddenCanvas');
 const hiddenCtx = hiddenCanvas.getContext('2d', { willReadFrequently: true });
 
 // --- Constants ---
-const AUDIO_BUFFER_SIZE = 4096; // Must be a power of 2
+const AUDIO_BUFFER_SIZE = 1024; // Smaller buffer for more frequent GPS updates
 const HEADER_PIXELS = 4; // Reserve pixels for metadata
+const SAMPLE_RATE = 16000; // Lower sample rate for simpler encoding
 
 // --- State ---
 let isRecording = false;
@@ -21,11 +22,9 @@ let isPlaying = false;
 let audioContext, microphone, audioProcessorNode;
 let map, userMarker, playbackMarker;
 
-// Path and Canvas data
-let recordedPath = []; // Array of {lat, lng, timestamp}
-let audioDataChunks = 0; // Count of audio chunks saved
-let lastCanvasPosition = null; // {x, y, angle} for drawing on canvas
-let geoToBounds = null; // To map GPS coordinates to canvas pixels
+// Simplified trail data
+let trailData = []; // Array of {lat, lng, timestamp, audioSamples, canvasX, canvasY}
+let canvasTrailPath = []; // For drawing the visual trail
 
 // --- Map Initialization ---
 function initMap() {
@@ -62,16 +61,22 @@ function decodeFloat32(r, g, b, a) {
 // --- Audio Handling ---
 async function setupAudio() {
     if (!audioContext) {
-        audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        audioContext = new (window.AudioContext || window.webkitAudioContext)({ 
+            sampleRate: SAMPLE_RATE 
+        });
     }
     if (audioContext.state === 'suspended') {
         await audioContext.resume();
     }
     
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const stream = await navigator.mediaDevices.getUserMedia({ 
+        audio: { 
+            sampleRate: SAMPLE_RATE,
+            channelCount: 1 
+        } 
+    });
     microphone = audioContext.createMediaStreamSource(stream);
     
-    // Using createScriptProcessor for broad compatibility. AudioWorklet is the modern replacement.
     audioProcessorNode = audioContext.createScriptProcessor(AUDIO_BUFFER_SIZE, 1, 1);
     audioProcessorNode.onaudioprocess = processAudio;
     
@@ -96,52 +101,62 @@ function processAudio(audioProcessingEvent) {
 
     const inputBuffer = audioProcessingEvent.inputBuffer;
     const pcmData = inputBuffer.getChannelData(0); // Raw Float32 audio samples
-
-    // The audio data is now in pcmData. We'll draw it when GPS updates.
-    // For now, we trigger a GPS read and pass the audio data along.
-    updateGeolocation(pcmData);
+    
+    // Convert to simpler format and trigger GPS update
+    const audioSamples = Array.from(pcmData);
+    getCurrentLocationAndStore(audioSamples);
 }
 
-// --- Geolocation and Path Drawing ---
-function updateGeolocation(audioData) {
+// --- Simplified GPS and Storage ---
+function getCurrentLocationAndStore(audioSamples) {
     navigator.geolocation.getCurrentPosition(position => {
         const { latitude, longitude } = position.coords;
-        const latLng = { lat: latitude, lng: longitude, timestamp: position.timestamp };
+        const timestamp = Date.now();
         
-        userMarker.setLatLng(latLng);
+        userMarker.setLatLng([latitude, longitude]);
+        map.panTo([latitude, longitude]);
 
         if (isRecording) {
-            map.panTo(latLng);
-            
-            if (recordedPath.length === 0) {
-                 // Initialize canvas mapping bounds on the first point
-                const boundsSize = 0.05; // Approx 5km area
+            // Initialize canvas bounds on first point
+            if (trailData.length === 0) {
+                const boundsSize = 0.01; // 1km area
                 geoToBounds = {
-                    latMin: latLng.lat - boundsSize / 2,
-                    latMax: latLng.lat + boundsSize / 2,
-                    lngMin: latLng.lng - boundsSize / 2,
-                    lngMax: latLng.lng + boundsSize / 2,
+                    latMin: latitude - boundsSize / 2,
+                    latMax: latitude + boundsSize / 2,
+                    lngMin: longitude - boundsSize / 2,
+                    lngMax: longitude + boundsSize / 2,
                 };
-                const canvasPos = geoToCanvas(latLng.lat, latLng.lng);
-                lastCanvasPosition = {x: canvasPos.x, y: canvasPos.y, angle: 0};
             }
             
-            drawOnCanvas(latLng, audioData);
-            
-            if (recordedPath.length > 0) {
-                const lastPoint = recordedPath[recordedPath.length - 1];
-                 L.polyline([
-                    [lastPoint.lat, lastPoint.lng],
-                    [latLng.lat, latLng.lng]
-                ], { color: '#FF0000', weight: 3 }).addTo(map);
+            const canvasPos = geoToCanvas(latitude, longitude);
+            if (canvasPos) {
+                // Store the data point
+                const dataPoint = {
+                    lat: latitude,
+                    lng: longitude,
+                    timestamp: timestamp,
+                    audioSamples: audioSamples,
+                    canvasX: Math.round(canvasPos.x),
+                    canvasY: Math.round(canvasPos.y)
+                };
+                
+                trailData.push(dataPoint);
+                drawAudioToCanvas(dataPoint);
+                
+                // Draw visual trail on map
+                if (trailData.length > 1) {
+                    const lastPoint = trailData[trailData.length - 2];
+                    L.polyline([
+                        [lastPoint.lat, lastPoint.lng],
+                        [latitude, longitude]
+                    ], { color: '#FF0000', weight: 3 }).addTo(map);
+                }
             }
-
-            recordedPath.push(latLng);
         }
     }, error => {
         console.error("Geolocation error:", error);
         updateStatus("Error: Could not get location.");
-    }, { enableHighAccuracy: true });
+    }, { enableHighAccuracy: true, timeout: 5000 });
 }
 
 function geoToCanvas(lat, lng) {
@@ -151,167 +166,99 @@ function geoToCanvas(lat, lng) {
     return { x, y };
 }
 
-function drawOnCanvas(currentLatLng, pcmData) {
-    const startPos = lastCanvasPosition;
-    const endPos = geoToCanvas(currentLatLng.lat, currentLatLng.lng);
-    if (!startPos || !endPos) return;
-
-    const dx = endPos.x - startPos.x;
-    const dy = endPos.y - startPos.y;
-    const distance = Math.sqrt(dx * dx + dy * dy);
-    
-    // Determine the angle for this segment. If standing still, use the last known angle.
-    let angle = startPos.angle;
-    if (distance > 0.1) { // Only update angle if moved significantly
-        angle = Math.atan2(dy, dx);
-    }
-    
+function drawAudioToCanvas(dataPoint) {
+    const { audioSamples, canvasX, canvasY } = dataPoint;
     const strokeWidth = parseInt(strokeWidthInput.value, 10);
-    const numSamples = pcmData.length;
-    const dataBlockHeight = Math.ceil((numSamples + HEADER_PIXELS) / strokeWidth);
     
-    // Create an ImageData object for our audio data block
-    const imageData = hiddenCtx.createImageData(strokeWidth, dataBlockHeight);
+    // Create a simple vertical strip of pixels for this audio chunk
+    const imageData = hiddenCtx.createImageData(strokeWidth, audioSamples.length);
     
-    // --- Encode Header ---
-    // Pixel 0: Sample Rate
-    const [r0, g0, b0, a0] = encodeFloat32(audioContext.sampleRate);
-    imageData.data.set([r0, g0, b0, a0], 0);
-
-    // Pixel 1: Timestamp (first part)
-    const [r1, g1, b1, a1] = encodeFloat32(currentLatLng.timestamp);
-     imageData.data.set([r1, g1, b1, a1], 4);
-    
-    // Pixels 2, 3: Reserved for future use (e.g., higher precision timestamp)
-    
-    // --- Encode Audio Data ---
-    for (let i = 0; i < numSamples; i++) {
-        const pixelIndex = (i + HEADER_PIXELS) * 4;
-        const [r, g, b, a] = encodeFloat32(pcmData[i]);
-        imageData.data[pixelIndex] = r;
-        imageData.data[pixelIndex + 1] = g;
-        imageData.data[pixelIndex + 2] = b;
-        imageData.data[pixelIndex + 3] = a;
+    for (let i = 0; i < audioSamples.length; i++) {
+        // Convert audio sample (-1 to 1) to grayscale (0 to 255)
+        const sample = Math.max(-1, Math.min(1, audioSamples[i]));
+        const grayValue = Math.round((sample + 1) * 127.5);
+        
+        // Fill the entire width of the stroke with this sample
+        for (let x = 0; x < strokeWidth; x++) {
+            const pixelIndex = (i * strokeWidth + x) * 4;
+            imageData.data[pixelIndex] = grayValue;     // R
+            imageData.data[pixelIndex + 1] = grayValue; // G  
+            imageData.data[pixelIndex + 2] = grayValue; // B
+            imageData.data[pixelIndex + 3] = 255;       // A
+        }
     }
-
-    // Save the current drawing state
-    hiddenCtx.save();
     
-    // Position and rotate the canvas context to draw the data block
-    hiddenCtx.translate(startPos.x, startPos.y);
-    hiddenCtx.rotate(angle);
-    
-    // Draw the encoded data
-    hiddenCtx.putImageData(imageData, 0, -dataBlockHeight / 2);
-
-    // Restore the context to its original state
-    hiddenCtx.restore();
-
-    // Update lastCanvasPosition for the next block
-    // We advance it along the current angle by the height of the block we just drew
-    lastCanvasPosition.x += Math.cos(angle) * dataBlockHeight;
-    lastCanvasPosition.y += Math.sin(angle) * dataBlockHeight;
-    lastCanvasPosition.angle = angle;
-    
-    audioDataChunks++;
+    // Draw at the GPS position
+    hiddenCtx.putImageData(imageData, canvasX, canvasY);
+    canvasTrailPath.push({x: canvasX, y: canvasY, width: strokeWidth, height: audioSamples.length});
 }
 
-// --- Playback ---
+// --- Simplified Playback ---
 async function playTrail() {
-    if (recordedPath.length < 2 || isPlaying) return;
+    if (trailData.length === 0 || isPlaying) return;
 
     isPlaying = true;
-    updateStatus("Decoding and playing trail...");
+    updateStatus("Playing trail...");
     startBtn.disabled = true;
-    stopBtn.disabled = false; // Allow stopping playback
+    stopBtn.disabled = false;
     playBtn.disabled = true;
     strokeWidthInput.disabled = true;
 
     if (!audioContext || audioContext.state === 'closed') {
-        audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        audioContext = new (window.AudioContext || window.webkitAudioContext)({ 
+            sampleRate: SAMPLE_RATE 
+        });
     }
 
-    let currentPathIndex = 0;
-    let decodedSamples = [];
-    let lastTimestamp = recordedPath[0].timestamp;
+    // Reconstruct audio from trail data
+    let allSamples = [];
+    let timeOffset = 0;
     
-    // Reset canvas position for reading
-    const firstPoint = geoToCanvas(recordedPath[0].lat, recordedPath[0].lng);
-    let readPosition = {x: firstPoint.x, y: firstPoint.y, angle: 0};
-    
-    const strokeWidth = parseInt(strokeWidthInput.value, 10);
-
-    for(let i = 0; i < audioDataChunks; i++) {
-        if (!isPlaying) break; // Check if playback was stopped
-
-        // --- Find correct position and angle on canvas ---
-        // Find which path segment this audio chunk belongs to
-        while(currentPathIndex < recordedPath.length - 2 && 
-              recordedPath[currentPathIndex+1].timestamp < lastTimestamp) {
-            currentPathIndex++;
+    for (let i = 0; i < trailData.length; i++) {
+        if (!isPlaying) break;
+        
+        const dataPoint = trailData[i];
+        const { canvasX, canvasY, audioSamples, timestamp } = dataPoint;
+        
+        // Add timing gaps between chunks
+        if (i > 0) {
+            const timeDiff = (timestamp - trailData[i-1].timestamp) / 1000.0;
+            const silenceSamples = Math.floor(timeDiff * SAMPLE_RATE) - audioSamples.length;
+            if (silenceSamples > 0) {
+                allSamples.push(...new Array(silenceSamples).fill(0));
+            }
         }
         
-        const p1 = geoToCanvas(recordedPath[currentPathIndex].lat, recordedPath[currentPathIndex].lng);
-        const p2 = geoToCanvas(recordedPath[currentPathIndex + 1].lat, recordedPath[currentPathIndex + 1].lng);
-        const dx = p2.x - p1.x;
-        const dy = p2.y - p1.y;
+        // Read audio data back from canvas to verify encoding
+        const strokeWidth = parseInt(strokeWidthInput.value, 10);
+        const imageData = hiddenCtx.getImageData(canvasX, canvasY, strokeWidth, audioSamples.length);
         
-        let angle = readPosition.angle;
-        if (Math.sqrt(dx*dx + dy*dy) > 0.1) {
-            angle = Math.atan2(dy, dx);
+        const decodedSamples = [];
+        for (let j = 0; j < audioSamples.length; j++) {
+            // Read from first column of pixels
+            const pixelIndex = j * strokeWidth * 4;
+            const grayValue = imageData.data[pixelIndex]; // R channel
+            const sample = (grayValue / 127.5) - 1; // Convert back to -1 to 1
+            decodedSamples.push(sample);
         }
         
-        // --- Read the data block ---
-        hiddenCtx.save();
-        hiddenCtx.translate(readPosition.x, readPosition.y);
-        hiddenCtx.rotate(angle);
-
-        // Read header first to get block height
-        const headerData = hiddenCtx.getImageData(0, -strokeWidth / 2, strokeWidth, 2);
-        const sampleRate = decodeFloat32(headerData.data[0], headerData.data[1], headerData.data[2], headerData.data[3]);
-        const timestamp = decodeFloat32(headerData.data[4], headerData.data[5], headerData.data[6], headerData.data[7]);
-
-        const dataBlockHeight = Math.ceil((AUDIO_BUFFER_SIZE + HEADER_PIXELS) / strokeWidth);
-        const imageData = hiddenCtx.getImageData(0, -dataBlockHeight / 2, strokeWidth, dataBlockHeight);
-        hiddenCtx.restore();
-
-        // --- Decode and schedule audio ---
-        const timeDiff = (timestamp - lastTimestamp) / 1000.0; // seconds
-        const silenceSamples = Math.max(0, Math.floor(timeDiff * sampleRate) - AUDIO_BUFFER_SIZE);
-        
-        // Add silence to respect the original timing
-        if (silenceSamples > 0) {
-            decodedSamples.push(...new Float32Array(silenceSamples));
-        }
-
-        // Decode audio samples
-        for (let j = 0; j < AUDIO_BUFFER_SIZE; j++) {
-            const pixelIndex = (j + HEADER_PIXELS) * 4;
-            const r = imageData.data[pixelIndex];
-            const g = imageData.data[pixelIndex + 1];
-            const b = imageData.data[pixelIndex + 2];
-            const a = imageData.data[pixelIndex + 3];
-            decodedSamples.push(decodeFloat32(r, g, b, a));
-        }
-        
-        lastTimestamp = timestamp;
-
-        // Update read position for the next block
-        readPosition.x += Math.cos(angle) * dataBlockHeight;
-        readPosition.y += Math.sin(angle) * dataBlockHeight;
-        readPosition.angle = angle;
+        allSamples.push(...decodedSamples);
     }
     
-    if (!isPlaying) { // If stopped during decoding
-        stopRecording(); // Reset UI
+    if (!isPlaying) {
+        stopRecording();
         return;
     }
     
-    updateStatus("Playing...");
-
-    // Create an AudioBuffer and play it
-    const audioBuffer = audioContext.createBuffer(1, decodedSamples.length, audioContext.sampleRate);
-    audioBuffer.copyToChannel(Float32Array.from(decodedSamples), 0);
+    if (allSamples.length === 0) {
+        updateStatus("No audio data to play");
+        stopRecording();
+        return;
+    }
+    
+    // Create and play audio buffer
+    const audioBuffer = audioContext.createBuffer(1, allSamples.length, SAMPLE_RATE);
+    audioBuffer.copyToChannel(Float32Array.from(allSamples), 0);
     
     const source = audioContext.createBufferSource();
     source.buffer = audioBuffer;
@@ -322,45 +269,45 @@ async function playTrail() {
     source.onended = () => {
         isPlaying = false;
         updateStatus("Playback finished.");
-        playBtn.disabled = recordedPath.length < 2;
+        playBtn.disabled = false;
         startBtn.disabled = false;
         stopBtn.disabled = true;
         strokeWidthInput.disabled = false;
         playbackMarker.setOpacity(0);
     };
 
-    // Animate the playback marker
-    let playbackStartTime = audioContext.currentTime;
-    let currentSegment = 0;
+    // Animate playback marker
+    animatePlaybackMarker(source.playbackRate.value);
+}
+
+function animatePlaybackMarker(playbackRate) {
+    if (!isPlaying || trailData.length === 0) return;
     
-    function animateMarker() {
-        if (!isPlaying) return;
+    const startTime = audioContext.currentTime;
+    let currentIndex = 0;
+    
+    function updateMarker() {
+        if (!isPlaying || currentIndex >= trailData.length) return;
         
-        const elapsedTime = (audioContext.currentTime - playbackStartTime) * source.playbackRate.value;
-        const elapsedMillis = elapsedTime * 1000;
+        const elapsedTime = (audioContext.currentTime - startTime) * playbackRate;
+        const targetTime = elapsedTime * 1000; // Convert to milliseconds
         
-        // Find which path segment we should be on based on time
-        while(currentSegment < recordedPath.length - 2 && 
-              (recordedPath[currentSegment+1].timestamp - recordedPath[0].timestamp) < elapsedMillis) {
-            currentSegment++;
+        // Find current position based on elapsed time
+        while (currentIndex < trailData.length - 1 && 
+               (trailData[currentIndex].timestamp - trailData[0].timestamp) < targetTime) {
+            currentIndex++;
         }
         
-        const p1 = recordedPath[currentSegment];
-        const p2 = recordedPath[currentSegment + 1];
+        if (currentIndex < trailData.length) {
+            const point = trailData[currentIndex];
+            playbackMarker.setLatLng([point.lat, point.lng]).setOpacity(1);
+            map.panTo([point.lat, point.lng]);
+        }
         
-        const segmentDuration = p2.timestamp - p1.timestamp;
-        const timeIntoSegment = elapsedMillis - (p1.timestamp - recordedPath[0].timestamp);
-        const progress = segmentDuration > 0 ? timeIntoSegment / segmentDuration : 0;
-        
-        const lat = p1.lat + (p2.lat - p1.lat) * progress;
-        const lng = p1.lng + (p2.lng - p1.lng) * progress;
-        
-        playbackMarker.setLatLng([lat, lng]).setOpacity(1);
-        map.panTo([lat, lng]);
-
-        requestAnimationFrame(animateMarker);
+        requestAnimationFrame(updateMarker);
     }
-    animateMarker();
+    
+    updateMarker();
 }
 
 // --- UI and State Management ---
@@ -370,12 +317,11 @@ function updateStatus(text) {
 
 function startRecording() {
     isRecording = true;
-    recordedPath = [];
-    audioDataChunks = 0;
-    lastCanvasPosition = null;
+    trailData = [];
+    canvasTrailPath = [];
     geoToBounds = null;
 
-    // Clear map overlays if any
+    // Clear map overlays
     map.eachLayer(layer => {
         if (layer instanceof L.Polyline) {
             map.removeLayer(layer);
@@ -395,13 +341,12 @@ function startRecording() {
         updateStatus("Error: Mic access denied.");
         stopRecording();
     });
-    // First geolocation call will be triggered by the first audio process event
 }
 
 function stopRecording() {
     if (isPlaying) {
-        isPlaying = false; // This will stop decoding/playback loops
-         if (audioContext && audioContext.state !== 'closed') {
+        isPlaying = false;
+        if (audioContext && audioContext.state !== 'closed') {
             audioContext.close().then(() => audioContext = null);
         }
     }
@@ -411,9 +356,9 @@ function stopRecording() {
     
     startBtn.disabled = false;
     stopBtn.disabled = true;
-    playBtn.disabled = recordedPath.length < 2;
+    playBtn.disabled = trailData.length === 0;
     strokeWidthInput.disabled = false;
-    updateStatus(recordedPath.length < 2 ? "Recording stopped. Path too short." : "Ready to play.");
+    updateStatus(trailData.length === 0 ? "Recording stopped. No data." : "Ready to play.");
 }
 
 // --- Event Listeners ---
