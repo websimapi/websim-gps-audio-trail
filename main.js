@@ -4,6 +4,7 @@ import 'leaflet';
 const startBtn = document.getElementById('startBtn');
 const stopBtn = document.getElementById('stopBtn');
 const playBtn = document.getElementById('playBtn');
+const playbackSpeedSlider = document.getElementById('playbackSpeed');
 const statusDiv = document.getElementById('status');
 const mapId = 'map';
 const hiddenCanvas = document.getElementById('hiddenCanvas');
@@ -13,6 +14,8 @@ const hiddenCtx = hiddenCanvas.getContext('2d', { willReadFrequently: true });
 const LOW_FREQ_BAND = [0, 255]; // Hz
 const MID_FREQ_BAND = [256, 1500]; // Hz
 const HIGH_FREQ_BAND = [1501, 5000]; // Hz
+const STROKE_RADIUS = 15; // px on hidden canvas
+const NUM_BINS = STROKE_RADIUS * 2; // Number of frequency bands to visualize in the stroke
 
 // --- State ---
 let isRecording = false;
@@ -24,7 +27,6 @@ let map, userMarker, playbackMarker;
 let recordedPath = []; // Array of {lat, lng}
 let currentPolylines = [];
 let geoToBounds = null; // To map GPS coordinates to canvas pixels
-const STROKE_RADIUS = 15; // px on hidden canvas
 
 // --- Map Initialization ---
 function initMap() {
@@ -51,15 +53,15 @@ async function setupAudio() {
     microphone = audioContext.createMediaStreamSource(stream);
     analyser = audioContext.createAnalyser();
     analyser.fftSize = 2048;
+    analyser.minDecibels = -90;
+    analyser.maxDecibels = -10;
     analyser.smoothingTimeConstant = 0.5;
     microphone.connect(analyser);
 
-    // This processor will run in the background to analyze audio
-    // A buffer size of 0 lets the browser pick the best one.
-    audioProcessorNode = audioContext.createScriptProcessor(0, 1, 1);
+    audioProcessorNode = audioContext.createScriptProcessor(2048, 1, 1);
     audioProcessorNode.onaudioprocess = analyzeAudio;
-    microphone.connect(audioProcessorNode); // Connect microphone to processor
-    audioProcessorNode.connect(audioContext.destination); // Connect processor to output
+    microphone.connect(audioProcessorNode);
+    audioProcessorNode.connect(audioContext.destination);
 }
 
 function stopAudio() {
@@ -69,7 +71,6 @@ function stopAudio() {
         audioProcessorNode.disconnect();
         microphone = null;
     }
-    // Don't disconnect analyser, it's connected to the processor which is now disconnected.
 }
 
 function analyzeAudio() {
@@ -78,42 +79,11 @@ function analyzeAudio() {
     const dataArray = new Uint8Array(bufferLength);
     analyser.getByteFrequencyData(dataArray);
 
-    const color = audioToColor(dataArray, audioContext.sampleRate, analyser.fftSize);
-    
-    updateGeolocation(color);
-}
-
-function getFrequencyBandIndices(band, sampleRate, fftSize) {
-    const [low, high] = band;
-    const nyquist = sampleRate / 2;
-    const lowIndex = Math.round(low / nyquist * (fftSize / 2));
-    const highIndex = Math.round(high / nyquist * (fftSize / 2));
-    return [lowIndex, highIndex];
-}
-
-function getAverageAmplitude(dataArray, startIndex, endIndex) {
-    let sum = 0;
-    for (let i = startIndex; i <= endIndex; i++) {
-        sum += dataArray[i];
-    }
-    const avg = sum / (endIndex - startIndex + 1);
-    return isNaN(avg) ? 0 : Math.min(255, avg * 2); // Amplify for better color
-}
-
-function audioToColor(dataArray, sampleRate, fftSize) {
-    const [lowStart, lowEnd] = getFrequencyBandIndices(LOW_FREQ_BAND, sampleRate, fftSize);
-    const [midStart, midEnd] = getFrequencyBandIndices(MID_FREQ_BAND, sampleRate, fftSize);
-    const [highStart, highEnd] = getFrequencyBandIndices(HIGH_FREQ_BAND, sampleRate, fftSize);
-
-    const r = getAverageAmplitude(dataArray, lowStart, lowEnd);
-    const g = getAverageAmplitude(dataArray, midStart, midEnd);
-    const b = getAverageAmplitude(dataArray, highStart, highEnd);
-
-    return { r: Math.round(r), g: Math.round(g), b: Math.round(b) };
+    updateGeolocation(dataArray);
 }
 
 // --- Geolocation and Path Drawing ---
-function updateGeolocation(color) {
+function updateGeolocation(audioData) {
     navigator.geolocation.getCurrentPosition(position => {
         const { latitude, longitude } = position.coords;
         const latLng = { lat: latitude, lng: longitude };
@@ -125,10 +95,9 @@ function updateGeolocation(color) {
             
             if (recordedPath.length > 0) {
                 const lastPoint = recordedPath[recordedPath.length - 1];
-                drawOnMap(lastPoint, latLng, color);
-                drawOnCanvas(lastPoint, latLng, color);
+                drawOnMap(lastPoint, latLng, audioData);
+                drawOnCanvas(lastPoint, latLng, audioData);
             } else {
-                // This is the first point. Set up the coordinate mapping.
                 const boundsSize = 0.05; // Approx 5km area
                 geoToBounds = {
                     latMin: latLng.lat - boundsSize / 2,
@@ -152,79 +121,121 @@ function geoToCanvas(lat, lng) {
     return { x, y };
 }
 
-function drawOnMap(startLatLng, endLatLng, color) {
-    const colorStr = `rgb(${color.r}, ${color.g}, ${color.b})`;
+function drawOnMap(startLatLng, endLatLng, audioData) {
+    // Average color for the map polyline
+    let r = 0, g = 0, b = 0;
+    const step = Math.floor(audioData.length / NUM_BINS);
+    for (let i = 0; i < NUM_BINS; i++) {
+        const color = amplitudeToColor(audioData[i * step], i, NUM_BINS);
+        r += color.r; g += color.g; b += color.b;
+    }
+    const avgColorStr = `rgb(${Math.round(r/NUM_BINS)}, ${Math.round(g/NUM_BINS)}, ${Math.round(b/NUM_BINS)})`;
+
     const polyline = L.polyline([
         [startLatLng.lat, startLatLng.lng],
         [endLatLng.lat, endLatLng.lng]
-    ], { color: colorStr, weight: 5 }).addTo(map);
+    ], { color: avgColorStr, weight: 5 }).addTo(map);
     currentPolylines.push(polyline);
 }
 
-function drawOnCanvas(startLatLng, endLatLng, color) {
+function hslToRgb(h, s, l) {
+    s /= 100; l /= 100;
+    let c = (1 - Math.abs(2 * l - 1)) * s,
+        x = c * (1 - Math.abs((h / 60) % 2 - 1)),
+        m = l - c / 2,
+        r = 0, g = 0, b = 0;
+    if (0 <= h && h < 60) { r = c; g = x; b = 0; }
+    else if (60 <= h && h < 120) { r = x; g = c; b = 0; }
+    else if (120 <= h && h < 180) { r = 0; g = c; b = x; }
+    else if (180 <= h && h < 240) { r = 0; g = x; b = c; }
+    else if (240 <= h && h < 300) { r = x; g = 0; b = c; }
+    else if (300 <= h && h < 360) { r = c; g = 0; b = x; }
+    r = Math.round((r + m) * 255); g = Math.round((g + m) * 255); b = Math.round((b + m) * 255);
+    return { r, g, b };
+}
+
+function amplitudeToColor(amplitude, index, total) {
+    const hue = (index / total) * 280; // 0 (red) to 280 (violet/purple)
+    const saturation = 90;
+    const lightness = Math.max(10, (amplitude / 255) * 80); // Ensure it's not pure black
+    return hslToRgb(hue, saturation, lightness);
+}
+
+function drawOnCanvas(startLatLng, endLatLng, dataArray) {
     const start = geoToCanvas(startLatLng.lat, startLatLng.lng);
     const end = geoToCanvas(endLatLng.lat, endLatLng.lng);
     if (!start || !end) return;
 
-    hiddenCtx.beginPath();
-    hiddenCtx.moveTo(start.x, start.y);
-    hiddenCtx.lineTo(end.x, end.y);
-    hiddenCtx.lineWidth = STROKE_RADIUS * 2;
-    hiddenCtx.strokeStyle = `rgb(${color.r}, ${color.g}, ${color.b})`;
-    hiddenCtx.lineCap = 'round';
-    hiddenCtx.stroke();
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    const distance = Math.sqrt(dx * dx + dy * dy);
+    if (distance < 0.1) return;
 
-    // Also draw a circle at the end point to ensure continuous data
-    hiddenCtx.beginPath();
-    hiddenCtx.arc(end.x, end.y, STROKE_RADIUS, 0, Math.PI * 2);
-    hiddenCtx.fillStyle = `rgb(${color.r}, ${color.g}, ${color.b})`;
-    hiddenCtx.fill();
+    const angle = Math.atan2(dy, dx);
+    const perpAngle = angle + Math.PI / 2;
+
+    const step = Math.floor(analyser.frequencyBinCount / NUM_BINS);
+
+    for (let i = 0; i < NUM_BINS; i++) {
+        const binIndex = i * step;
+        const amplitude = dataArray[binIndex] || 0;
+        const color = amplitudeToColor(amplitude, i, NUM_BINS);
+        
+        const offset = i - STROKE_RADIUS;
+
+        const startX = start.x + Math.cos(perpAngle) * offset;
+        const startY = start.y + Math.sin(perpAngle) * offset;
+        const endX = end.x + Math.cos(perpAngle) * offset;
+        const endY = end.y + Math.sin(perpAngle) * offset;
+
+        hiddenCtx.beginPath();
+        hiddenCtx.moveTo(startX, startY);
+        hiddenCtx.lineTo(endX, endY);
+        hiddenCtx.strokeStyle = `rgb(${color.r},${color.g},${color.b})`;
+        hiddenCtx.lineWidth = 1.5; // Slightly thicker lines to avoid gaps
+        hiddenCtx.stroke();
+    }
 }
 
 // --- Playback ---
-function colorToAudio(oscBank, color) {
-    const [oscLow, oscMid, oscHigh] = oscBank;
+class SpectrumSynth {
+    constructor(audioCtx, numOscillators) {
+        this.ctx = audioCtx;
+        this.numOsc = numOscillators;
+        this.oscs = [];
+        const nyquist = audioCtx.sampleRate / 2;
 
-    // Map color channel intensity to gain (volume)
-    const gainLow = color.r / 255;
-    const gainMid = color.g / 255;
-    const gainHigh = color.b / 255;
+        for (let i = 0; i < numOscillators; i++) {
+            const freq = (i / numOscillators) * (nyquist * 0.8); // Cover 80% of audible spectrum
 
-    const now = audioContext.currentTime;
-    oscLow.gain.gain.linearRampToValueAtTime(gainLow, now + 0.05);
-    oscMid.gain.gain.linearRampToValueAtTime(gainMid, now + 0.05);
-    oscHigh.gain.gain.linearRampToValueAtTime(gainHigh, now + 0.05);
-}
-
-function createOscillatorBank() {
-    if (!audioContext) {
-        audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            const osc = this.ctx.createOscillator();
+            const gain = this.ctx.createGain();
+            osc.frequency.value = freq;
+            gain.gain.value = 0;
+            osc.connect(gain);
+            gain.connect(this.ctx.destination);
+            osc.start();
+            this.oscs.push({ osc, gain });
+        }
     }
-    
-    const createOsc = (freq) => {
-        const osc = audioContext.createOscillator();
-        const gain = audioContext.createGain();
-        osc.frequency.value = freq;
-        osc.connect(gain);
-        gain.connect(audioContext.destination);
-        gain.gain.value = 0;
-        osc.start();
-        return { osc, gain };
-    };
 
-    const oscLow = createOsc((LOW_FREQ_BAND[0] + LOW_FREQ_BAND[1]) / 2);
-    const oscMid = createOsc((MID_FREQ_BAND[0] + MID_FREQ_BAND[1]) / 2);
-    const oscHigh = createOsc((HIGH_FREQ_BAND[0] + HIGH_FREQ_BAND[1]) / 2);
-    
-    return [oscLow, oscMid, oscHigh];
-}
+    update(spectrum) { // spectrum is array of amplitudes [0, 255]
+        const now = this.ctx.currentTime;
+        for (let i = 0; i < this.numOsc; i++) {
+            const amp = spectrum[i] / 255;
+            // Use an exponential ramp for smoother volume changes
+            this.oscs[i].gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, amp), now + 0.05);
+        }
+    }
 
-function stopOscillatorBank(oscBank) {
-    oscBank.forEach(({ osc, gain }) => {
-        const now = audioContext.currentTime;
-        gain.gain.linearRampToValueAtTime(0, now + 0.1);
-        osc.stop(now + 0.2);
-    });
+    stop() {
+        const now = this.ctx.currentTime;
+        this.oscs.forEach(({ osc, gain }) => {
+            gain.gain.cancelScheduledValues(now);
+            gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.2);
+            osc.stop(now + 0.3);
+        });
+    }
 }
 
 function playTrail() {
@@ -233,10 +244,14 @@ function playTrail() {
     isPlaying = true;
     updateStatus("Playing trail...");
     startBtn.disabled = true;
-    stopBtn.disabled = true;
+    stopBtn.disabled = false; // Allow stopping playback
     playBtn.disabled = true;
+    playbackSpeedSlider.disabled = true;
 
-    const oscillatorBank = createOscillatorBank();
+    if (!audioContext || audioContext.state === 'closed') {
+        audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    const synth = new SpectrumSynth(audioContext, NUM_BINS);
     
     let currentPointIndex = 0;
     playbackMarker.setLatLng([recordedPath[0].lat, recordedPath[0].lng]).setOpacity(1);
@@ -244,29 +259,43 @@ function playTrail() {
     
     function animate() {
         if (currentPointIndex >= recordedPath.length || !isPlaying) {
-            stopOscillatorBank(oscillatorBank);
+            synth.stop();
             playbackMarker.setOpacity(0);
             isPlaying = false;
             updateStatus("Playback finished.");
             playBtn.disabled = recordedPath.length < 2;
             startBtn.disabled = false;
-            stopBtn.disabled = true; // Stop should be disabled when not recording
+            stopBtn.disabled = true;
+            playbackSpeedSlider.disabled = false;
             return;
         }
 
         const point = recordedPath[currentPointIndex];
         playbackMarker.setLatLng([point.lat, point.lng]);
-        map.panTo([point.lat, point.lng]);
         
         const canvasPos = geoToCanvas(point.lat, point.lng);
         if (canvasPos) {
-            const pixelData = hiddenCtx.getImageData(canvasPos.x, canvasPos.y, 1, 1).data;
-            const color = { r: pixelData[0], g: pixelData[1], b: pixelData[2] };
-            colorToAudio(oscillatorBank, color);
+            const dx = (currentPointIndex > 0) ? point.lng - recordedPath[currentPointIndex - 1].lng : 1;
+            const dy = (currentPointIndex > 0) ? point.lat - recordedPath[currentPointIndex - 1].lat : 0;
+            const angle = Math.atan2(dy, dx);
+            const perpAngle = angle + Math.PI / 2;
+
+            const spectrum = [];
+            for (let i = 0; i < NUM_BINS; i++) {
+                const offset = i - STROKE_RADIUS;
+                const x = canvasPos.x + Math.cos(perpAngle) * offset;
+                const y = canvasPos.y + Math.sin(perpAngle) * offset;
+
+                const pixelData = hiddenCtx.getImageData(Math.round(x), Math.round(y), 1, 1).data;
+                const lightness = (pixelData[0] + pixelData[1] + pixelData[2]) / 3;
+                spectrum.push(lightness);
+            }
+            synth.update(spectrum);
         }
         
         currentPointIndex++;
-        setTimeout(animate, 200); // 200ms per step
+        const playbackSpeed = parseFloat(playbackSpeedSlider.value);
+        setTimeout(animate, 200 / playbackSpeed);
     }
     
     animate();
@@ -282,12 +311,11 @@ function startRecording() {
     recordedPath = [];
     currentPolylines.forEach(pl => map.removeLayer(pl));
     currentPolylines = [];
+    geoToBounds = null;
     
-    // Clear and setup canvas
     hiddenCtx.clearRect(0, 0, hiddenCanvas.width, hiddenCanvas.height);
-    hiddenCtx.fillStyle = 'black';
+    hiddenCtx.fillStyle = '#0a0a0a'; // Near-black to avoid 0 values
     hiddenCtx.fillRect(0, 0, hiddenCanvas.width, hiddenCanvas.height);
-    hiddenCtx.globalCompositeOperation = 'lighter'; // Additive blending for overlaps
 
     startBtn.disabled = true;
     stopBtn.disabled = false;
@@ -299,15 +327,17 @@ function startRecording() {
         updateStatus("Error: Mic access denied.");
         stopRecording();
     });
-    // Start polling location immediately, color is irrelevant here
-    updateGeolocation({ r: 0, g: 0, b: 0 }); 
+    updateGeolocation([]);
 }
 
 function stopRecording() {
-    isRecording = false;
-    // If playback is running, stop it via isPlaying flag.
-    if(isPlaying) isPlaying = false; 
+    if (isPlaying) { // If playing, stop playback
+        isPlaying = false; // The animation loop will handle the rest
+        updateStatus("Playback stopped.");
+        return;
+    }
     
+    isRecording = false;
     stopAudio();
     
     startBtn.disabled = false;
@@ -324,12 +354,10 @@ playBtn.addEventListener('click', playTrail);
 // --- Initialization ---
 window.onload = () => {
     initMap();
-    // Clear canvas on load
     hiddenCtx.fillStyle = 'black';
     hiddenCtx.fillRect(0, 0, hiddenCanvas.width, hiddenCanvas.height);
 
     updateStatus("Ready. Grant location access.");
-    // Initial location fetch to center map
     navigator.geolocation.getCurrentPosition(position => {
         const { latitude, longitude } = position.coords;
         map.setView([latitude, longitude], 16);

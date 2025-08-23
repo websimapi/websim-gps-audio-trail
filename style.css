@@ -27,6 +27,10 @@ body, html {
     box-shadow: 0 2px 5px rgba(0,0,0,0.2);
 }
 
+#controls input[type="range"] {
+    width: 100%;
+}
+
 #controls button {
     padding: 8px 12px;
     border: 1px solid #ccc;
