@@ -1,0 +1,55 @@
+body, html {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    width: 100%;
+    font-family: sans-serif;
+    overflow: hidden;
+}
+
+#map {
+    height: 100%;
+    width: 100%;
+    background-color: #333;
+}
+
+#controls {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    z-index: 1000;
+    background: rgba(255, 255, 255, 0.8);
+    padding: 10px;
+    border-radius: 5px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    box-shadow: 0 2px 5px rgba(0,0,0,0.2);
+}
+
+#controls button {
+    padding: 8px 12px;
+    border: 1px solid #ccc;
+    border-radius: 3px;
+    cursor: pointer;
+    background-color: #f9f9f9;
+}
+
+#controls button:hover:not(:disabled) {
+    background-color: #e9e9e9;
+}
+
+#controls button:disabled {
+    cursor: not-allowed;
+    background-color: #ddd;
+    color: #888;
+}
+
+#status {
+    padding: 5px;
+    font-size: 0.9em;
+    text-align: center;
+    background: #eee;
+    border-radius: 3px;
+}
+
