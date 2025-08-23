@@ -21,14 +21,25 @@ body, html {
     background: rgba(255, 255, 255, 0.8);
     padding: 10px;
     border-radius: 5px;
-    display: flex;
-    flex-direction: column;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
     gap: 8px;
     box-shadow: 0 2px 5px rgba(0,0,0,0.2);
+    align-items: center;
+}
+
+#controls > button, #controls > div {
+    grid-column: 1 / -1; /* Make these elements span both columns */
 }
 
 #controls input[type="range"] {
     width: 100%;
+    grid-column: 1 / -1;
+}
+
+#controls label {
+    justify-self: end;
+    font-size: 0.9em;
 }
 
 #controls button {
