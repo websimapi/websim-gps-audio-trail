@@ -22,7 +22,7 @@ body, html {
     padding: 10px;
     border-radius: 5px;
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: auto 1fr;
     gap: 8px;
     box-shadow: 0 2px 5px rgba(0,0,0,0.2);
     align-items: center;
@@ -34,7 +34,6 @@ body, html {
 
 #controls input[type="range"] {
     width: 100%;
-    grid-column: 1 / -1;
 }
 
 #controls label {
